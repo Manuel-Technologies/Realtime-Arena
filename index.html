@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Realtime Arena</title>
+<style>
+  :root {
+    --bg:#0b1020; --panel:#0f172a; --text:#e5e7eb; --muted:#94a3b8;
+    --accent:#3b82f6; --good:#22c55e; --bad:#ef4444;
+  }
+  html,body { height:100%; margin:0; }
+  body { background:var(--bg); color:var(--text); font: 14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, Arial; overflow:hidden; }
+  header { position:fixed; inset:12px 12px auto 12px; display:flex; gap:8px; align-items:center; z-index:10; }
+  .brand { font-weight:800; letter-spacing:.3px; }
+  .pill { border:1px solid #334155; color:#cbd5e1; border-radius:999px; padding:4px 8px; font-size:12px; }
+  #hud { position:fixed; right:12px; top:12px; display:flex; gap:8px; z-index:10; }
+  #board { position:fixed; right:12px; bottom:12px; width:260px; background:var(--panel); border:1px solid #1f2937; border-radius:14px; padding:10px; max-height:50vh; overflow:auto; }
+  #board h3 { margin:0 0 8px 0; font-size:13px; color:var(--muted); }
+  #players { display:flex; flex-direction:column; gap:6px; }
+  .row { display:flex; align-items:center; gap:8px; }
+  .dot { width:10px; height:10px; border-radius:50%; flex:0 0 auto; }
+  .name { flex:1; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  canvas { display:block; width:100vw; height:100vh; background:
+    radial-gradient(1200px 800px at 50% 50%, #0e162e 0%, #0b1020 60%, #0b1020 100%);
+  }
+
+  /* join modal */
+  #join { position:fixed; inset:0; display:grid; place-items:center; background:rgba(0,0,0,.25); backdrop-filter: blur(2px); }
+  .card { width:min(92vw, 420px); background:var(--panel); border:1px solid #1f2937; border-radius:16px; padding:16px; box-shadow:0 10px 30px rgba(0,0,0,.35);}
+  .card h2 { margin:0 0 10px 0; font-size:16px; }
+  input[type=text] { width:100%; padding:12px 14px; border-radius:12px; border:1px solid #334155; background:#0b1328; color:var(--text); }
+  .actions { display:flex; gap:10px; margin-top:12px; }
+  button { cursor:pointer; border:1px solid #334155; background:#111827; color:var(--text); padding:10px 14px; border-radius:12px; font-weight:700; }
+  button.primary { background:var(--accent); border-color:var(--accent); }
+  #latency { color:var(--muted); font-size:12px; }
+  /* mobile joystick */
+  #stick { position:fixed; left:16px; bottom:16px; width:132px; height:132px; touch-action:none; opacity:.9; }
+  #ring { width:132px; height:132px; border-radius:50%; border:2px dashed #334155; position:absolute; }
+  #nub { width:56px; height:56px; border-radius:50%; background:#1f2a48; border:2px solid #334155; position:absolute; left:38px; top:38px; }
+  @media (min-width: 900px) { #stick { display:none; } }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">⚡ Realtime Arena</span>
+  <span id="ws" class="pill">ws: connecting…</span>
+  <span id="fps" class="pill">fps: --</span>
+</header>
+
+<div id="hud">
+  <span id="latency" class="pill">ping: -- ms</span>
+</div>
+
+<aside id="board">
+  <h3>Players</h3>
+  <div id="players"></div>
+</aside>
+
+<!-- Join modal -->
+<div id="join">
+  <div class="card">
+    <h2>Choose a name to join</h2>
+    <input id="name" type="text" maxlength="24" placeholder="e.g. Emmanuel" />
+    <div class="actions">
+      <button id="go" class="primary">Join</button>
+    </div>
+  </div>
+</div>
+
+<!-- Mobile joystick -->
+<div id="stick">
+  <div id="ring"></div>
+  <div id="nub"></div>
+</div>
+
+<canvas id="canvas"></canvas>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+
+  // --- Canvas setup (hi-DPI) ---
+  const canvas = $("canvas");
+  const ctx = canvas.getContext("2d");
+  function resize() {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    canvas.width = Math.floor(innerWidth * dpr);
+    canvas.height = Math.floor(innerHeight * dpr);
+    canvas.style.width = innerWidth + "px";
+    canvas.style.height = innerHeight + "px";
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  addEventListener("resize", resize, { passive:true });
+  resize();
+
+  // --- Connection ---
+  const WS_URL = (location.protocol === "https:" ? "wss://" : "ws://") + location.host;
+  let ws, myId = null, world = { w: 2400, h: 1400 };
+  let connected = false;
+
+  const statusWS = $("ws");
+  function connect() {
+    ws = new WebSocket(WS_URL);
+    statusWS.textContent = "ws: connecting…";
+    ws.onopen = () => { connected = true; statusWS.textContent = "ws: connected"; sendHello(); };
+    ws.onclose = () => { connected = false; statusWS.textContent = "ws: closed"; };
+    ws.onerror = () => { statusWS.textContent = "ws: error"; };
+    ws.onmessage = onMessage;
+  }
+  connect();
+
+  // --- Game state (client-side) ---
+  const players = new Map(); // id -> {id,name,color, x,y, tx,ty}
+  function upsert(p) {
+    const cur = players.get(p.id) || {};
+    players.set(p.id, {
+      id: p.id,
+      name: p.name ?? cur.name ?? ("Player-" + (p.id?.slice?.(0,4) || "")),
+      color: p.color ?? cur.color ?? "#3b82f6",
+      x: p.x ?? cur.x ?? 0,
+      y: p.y ?? cur.y ?? 0,
+      tx: p.x ?? cur.tx ?? 0, // target for lerp
+      ty: p.y ?? cur.ty ?? 0
+    });
+  }
+  function remove(id) { players.delete(id); }
+
+  // --- Incoming messages ---
+  function onMessage(e) {
+    const msg = JSON.parse(e.data);
+    if (msg.type === "welcome") {
+      myId = msg.id; world = msg.world || world;
+      (msg.players || []).forEach(upsert);
+      updateBoard();
+      $("join").style.display = "grid";
+    }
+    if (msg.type === "joined") { upsert(msg.player); updateBoard(); }
+    if (msg.type === "left") { remove(msg.id); updateBoard(); }
+    if (msg.type === "state") {
+      // Server state: positions only (compact). Lerp targets.
+      for (const p of msg.players) {
+        const cur = players.get(p.id);
+        if (!cur) continue;
+        cur.tx = p.x; cur.ty = p.y;
+      }
+    }
+    if (msg.type === "pong") {
+      const rtt = Date.now() - msg.t;
+      $("latency").textContent = `ping: ${rtt} ms`;
+    }
+  }
+
+  // --- Join flow ---
+  $("go").onclick = () => {
+    $("join").style.display = "none";
+    sendHello();
+  };
+  function sendHello() {
+    if (!ws || ws.readyState !== 1) return;
+    const name = ($("name").value || "").trim() || "Player";
+    ws.send(JSON.stringify({ type: "hello", name }));
+    // Immediately ask for ping so user sees latency
+    ws.send(JSON.stringify({ type: "ping", t: Date.now() }));
+  }
+
+  // --- Inputs (keyboard + joystick) ---
+  const input = { up:false, down:false, left:false, right:false };
+  const keymap = { ArrowUp:"up", KeyW:"up", ArrowDown:"down", KeyS:"down", ArrowLeft:"left", KeyA:"left", ArrowRight:"right", KeyD:"right" };
+  addEventListener("keydown", (e)=>{ const k = keymap[e.code]; if (k && !input[k]) { input[k]=true; sendInput(); }});
+  addEventListener("keyup",   (e)=>{ const k = keymap[e.code]; if (k &&  input[k]) { input[k]=false; sendInput(); }});
+
+  // Mobile joystick
+  const stick = $("stick"), nub = $("nub");
+  let joyActive=false;
+  const center = { x: 66, y: 66, r: 50 };
+  function setJoystick(dx, dy) {
+    // deadzone
+    const dz = 8;
+    input.left  = dx < -dz;
+    input.right = dx >  dz;
+    input.up    = dy < -dz;
+    input.down  = dy >  dz;
+    sendInput();
+  }
+  function moveNub(pageX, pageY) {
+    const rect = stick.getBoundingClientRect();
+    const x = pageX - rect.left;
+    const y = pageY - rect.top;
+    let dx = x - center.x, dy = y - center.y;
+    const m = Math.hypot(dx, dy);
+    if (m > center.r) { dx = dx * center.r / m; dy = dy * center.r / m; }
+    nub.style.left = (center.x + dx - 28) + "px";
+    nub.style.top  = (center.y + dy - 28) + "px";
+    setJoystick(dx, dy);
+  }
+  stick.addEventListener("pointerdown", (e)=>{ joyActive=true; stick.setPointerCapture(e.pointerId); moveNub(e.pageX, e.pageY); });
+  stick.addEventListener("pointermove", (e)=>{ if (joyActive) moveNub(e.pageX, e.pageY); });
+  stick.addEventListener("pointerup",   (e)=>{ joyActive=false; nub.style.left="38px"; nub.style.top="38px";
+    input.up=input.down=input.left=input.right=false; sendInput(); });
+
+  function sendInput() {
+    if (!ws || ws.readyState !== 1) return;
+    ws.send(JSON.stringify({ type:"input", ...input }));
+  }
+
+  // --- Rendering loop (lerp + cosmetics) ---
+  let last = performance.now(), frames=0, fpsTime=0;
+  function loop(t) {
+    const dt = (t - last) / 1000; last = t;
+    frames++; fpsTime += dt; if (fpsTime > 0.5) { $("fps").textContent = `fps: ${Math.round(frames/fpsTime)}`; frames=0; fpsTime=0; }
+
+    // Clear
+    ctx.clearRect(0,0,canvas.width, canvas.height);
+
+    // World bounds visualization (subtle grid)
+    drawGrid();
+
+    // Smoothly approach server positions
+    for (const p of players.values()) {
+      const k = 10; // lerp stiffness
+      p.x += (p.tx - p.x) * Math.min(1, k*dt);
+      p.y += (p.ty - p.y) * Math.min(1, k*dt);
+    }
+
+    // Camera: follow me
+    const me = players.get(myId);
+    const camX = me ? clamp(me.x - innerWidth/2, 0, world.w - innerWidth) : (world.w - innerWidth)/2;
+    const camY = me ? clamp(me.y - innerHeight/2, 0, world.h - innerHeight) : (world.h - innerHeight)/2;
+
+    // Render players
+    for (const p of players.values()) {
+      drawPlayer(p, p.id === myId, -camX, -camY);
+    }
+
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  function drawGrid() {
+    ctx.save();
+    ctx.globalAlpha = 0.15;
+    const step = 80;
+    const w = innerWidth, h = innerHeight;
+    for (let x = (-(0 % step)); x < w; x += step) {
+      ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,h); ctx.strokeStyle = "#1f2a48"; ctx.lineWidth = 1; ctx.stroke();
+    }
+    for (let y = (-(0 % step)); y < h; y += step) {
+      ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(w,y); ctx.strokeStyle = "#1f2a48"; ctx.lineWidth = 1; ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawPlayer(p, isMe, ox, oy) {
+    const x = p.x + ox, y = p.y + oy;
+    // body
+    ctx.beginPath();
+    ctx.arc(x, y, 14, 0, Math.PI*2);
+    ctx.fillStyle = p.color;
+    ctx.fill();
+    // outline
+    ctx.lineWidth = isMe ? 4 : 2;
+    ctx.strokeStyle = isMe ? "rgba(255,255,255,.9)" : "rgba(255,255,255,.5)";
+    ctx.stroke();
+    // name
+    ctx.font = "12px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(229,231,235,.95)";
+    ctx.fillText(p.name || "Player", x, y - 20);
+  }
+
+  // --- Scoreboard / roster ---
+  function updateBoard() {
+    const list = [...players.values()].sort((a,b)=> (a.name||"").localeCompare(b.name||""));
+    $("players").innerHTML = list.map(p => `
+      <div class="row">
+        <span class="dot" style="background:${p.color}"></span>
+        <span class="name">${p.name || "Player"}</span>
+        <span class="pill">${p.id === myId ? "you" : p.id.slice(0,4)}</span>
+      </div>
+    `).join("");
+  }
+
+  // Periodic ping
+  setInterval(()=>{ if (ws && ws.readyState===1) ws.send(JSON.stringify({type:"ping", t:Date.now()})); }, 5000);
+
+  // Helpers
+  function clamp(v, lo, hi){ return Math.max(lo, Math.min(hi, v)); }
+})();
+</script>
+</body>
+</html>
